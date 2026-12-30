@@ -1,4 +1,4 @@
-Third-party notices for Night Timer 1.0.0 (Windows x64)
+Third-party notices for Night Timer 1.0.1 (Windows x64)
 
 License files included with the dependencies in the release build.
 

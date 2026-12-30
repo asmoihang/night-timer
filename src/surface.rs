@@ -154,7 +154,17 @@ mod tests {
             ticks: 1000,
         };
         let mut m = Model::new(n);
-        for (name, t) in [("start", 0), ("fixed", 0), ("run", 1062), ("alert", 3555)] {
+        for (name, t) in [
+            ("start", 0),
+            ("fixed", 0),
+            ("run", 1062),
+            ("alert", 3555),
+            ("locked", 0),
+            ("locked-run", 1062),
+            ("locked-alert", 3555),
+        ] {
+            m.plan = None;
+            m.form.force_when_locked = name.starts_with("locked");
             m.form.fixed = name == "fixed";
             if m.form.fixed {
                 m.form.put(true, 0);

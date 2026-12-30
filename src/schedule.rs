@@ -63,6 +63,7 @@ pub fn date_parts(now: Now, target: i64) -> (String, String) {
 pub struct Form {
     pub fixed: bool,
     pub remind: bool,
+    pub force_when_locked: bool,
     values: [u32; 2],
 }
 
@@ -71,6 +72,7 @@ impl Form {
         Self {
             fixed: false,
             remind: true,
+            force_when_locked: false,
             values: [60, ((now.local().hour() + 1) % 24) * 60],
         }
     }
@@ -131,6 +133,7 @@ impl Form {
         Ok(Plan {
             fixed: self.fixed,
             remind: self.remind,
+            force_when_locked: self.force_when_locked,
             span: ms,
             until: if self.fixed {
                 n.wall + ms
@@ -154,6 +157,7 @@ pub enum Event {
 pub struct Plan {
     pub remind: bool,
     pub alert: bool,
+    pub force_when_locked: bool,
     fixed: bool,
     pub span: i64,
     until: i64,

@@ -18,6 +18,7 @@ pub enum Key {
     Field(bool),
     Preset(usize),
     Reminder,
+    ForceWhenLocked,
     Start,
     Later,
     Cancel,
@@ -85,13 +86,14 @@ impl Model {
             Mode(f) => Area(if f { 204. } else { 26. }, 60., 178., 46.),
             Step(h, inc) => Area(
                 self.input_center(h) - 38.,
-                if inc == 1 { 115. } else { 220. },
+                if inc == 1 { 111. } else { 206. },
                 76.,
-                35.,
+                32.,
             ),
-            Field(h) => Area(self.input_center(h) - 46., 150., 92., 70.),
-            Preset(i) => Area(26. + 91.5 * i as f32, 267., 81.5, 36.),
-            Reminder => Area(26., 334., 356., 46.),
+            Field(h) => Area(self.input_center(h) - 46., 143., 92., 63.),
+            Preset(i) => Area(26. + 91.5 * i as f32, 245., 81.5, 36.),
+            Reminder => Area(26., 291., 356., 38.),
+            ForceWhenLocked => Area(26., 332., 356., 50.),
             Start => Area(26., 391., 356., 52.),
             Later => Area(26., y, 172., 52.),
             Cancel => Area(210., y, 172., 52.),
@@ -109,6 +111,7 @@ impl Model {
                 Preset(2),
                 Preset(3),
                 Reminder,
+                ForceWhenLocked,
                 Start,
             ]
         } else {
@@ -375,6 +378,15 @@ impl Frame {
         self.num(clock, left + w1 + 6. + w2 / 2., y, sz + 2., b);
         self.text("关机", left + w1 + w2 + 12. + sz, y, sz, a, false)
     }
+    fn toggle(&mut self, y: f32, on: bool, accent: u32) {
+        self.solid(
+            Area(342., y - 11., 40., 22.),
+            11.,
+            if on { accent } else { 0xa3afc1 },
+            255,
+        );
+        self.circle(if on { 371. } else { 353. }, y, 8.5, WHITE, 255);
+    }
     fn setup(&mut self, m: &Model, n: Now) {
         let form = &m.form;
         self.solid(Area(26., 60., 356., 46.), 11.5, 0xe8edf6, 255);
@@ -425,20 +437,20 @@ impl Frame {
             self.pair(
                 form.part(h) as i64,
                 x,
-                185.,
-                72.,
+                174.,
+                68.,
                 39.,
                 if m.focus == Some(Field(h)) { BLUE } else { INK },
             );
             self.text(
                 unit,
                 x + if form.fixed { 57. } else { 65. },
-                202.,
+                191.,
                 17.,
                 0x516078,
                 false,
             );
-            for (y, t) in [(133., 1.), (237., -1.)] {
+            for (y, t) in [(127., 1.), (222., -1.)] {
                 self.line(
                     &[
                         (x - 6., y + t * 2.9),
@@ -464,28 +476,52 @@ impl Frame {
             );
             let c = if active { 0x2957eb } else { 0x46546c };
             if form.fixed {
-                self.num(format!("{:02}:{:02}", v / 60, v % 60), x, 285., 16., c)
+                self.num(format!("{:02}:{:02}", v / 60, v % 60), x, 263., 16., c)
             } else {
                 self.text(
                     ["15 分钟", "30 分钟", "1 小时", "2 小时"][i],
                     x,
-                    285.,
+                    263.,
                     14.,
                     c,
                     active,
                 )
             }
         }
-        self.line(&[(27., 324.), (381., 324.)], 0xe8ecf2, 1.);
-        self.bell(36., 357., 0.84, 0x445574);
-        self.text("关机前 1 分钟提醒", 118., 357., 15., 0x2a3954, false);
-        self.solid(
-            Area(340., 345., 42., 24.),
-            12.,
-            if form.remind { BLUE } else { 0xa3afc1 },
-            255,
+        self.bell(36., 310., 0.84, 0x445574);
+        self.text("关机前 1 分钟提醒", 118., 310., 15., 0x2a3954, false);
+        self.toggle(310., form.remind, BLUE);
+        self.line(&[(27., 331.), (381., 331.)], 0xe8ecf2, 1.);
+        let lock_color = if form.force_when_locked {
+            0xac510b
+        } else {
+            0x445574
+        };
+        self.ring(
+            36.,
+            346.,
+            4.6,
+            TAU * 0.5,
+            TAU * 0.5,
+            1.55,
+            Shader::SolidColor(color(lock_color, 255)),
         );
-        self.circle(if form.remind { 370. } else { 352. }, 357., 9., WHITE, 255);
+        self.outline(Area(29., 346., 14., 11.), 2.6, lock_color, 255, 1.5);
+        self.line(&[(36., 350.), (36., 353.)], lock_color, 1.55);
+        self.text("锁屏时允许强制关机", 123.5, 349., 15., 0x2a3954, false);
+        self.text(
+            "仅本次有效，未保存的内容可能丢失",
+            160.,
+            370.,
+            13.,
+            if form.force_when_locked {
+                0x9f4b0d
+            } else {
+                0x5d6b80
+            },
+            false,
+        );
+        self.toggle(355., form.force_when_locked, 0xc06313);
         let button = m.bounds(Start);
         let plan = form.plan(n);
         if plan.is_ok() {
@@ -567,24 +603,50 @@ impl Frame {
                 }
             }
             self.date(n, p.target(n), true);
-            self.bell(138., 469., 0.69, 0xceddf7);
-            self.text(
-                if p.remind {
-                    "关机前 1 分钟提醒"
-                } else {
-                    "已关闭关机前提醒"
-                },
-                216.,
-                469.,
-                14.,
-                0xd3e2ff,
-                false,
-            );
+            if p.force_when_locked {
+                self.text(
+                    if p.remind {
+                        "提前 1 分钟提醒 · 锁屏时可强制关机"
+                    } else {
+                        "提醒已关闭 · 锁屏时可强制关机"
+                    },
+                    204.,
+                    469.,
+                    14.,
+                    0xffdfaa,
+                    false,
+                );
+            } else {
+                self.bell(138., 469., 0.69, 0xceddf7);
+                self.text(
+                    if p.remind {
+                        "关机前 1 分钟提醒"
+                    } else {
+                        "已关闭关机前提醒"
+                    },
+                    216.,
+                    469.,
+                    14.,
+                    0xd3e2ff,
+                    false,
+                );
+            }
         } else {
             self.text("电脑将在", 137., 112., 21., WHITE, true);
             self.num(secs.to_string(), 204., 110., 33., 0xffe197);
             self.text("秒后关机", 271., 112., 21., WHITE, true);
-            self.text("请及时保存文件", 204., 153., 15., 0xe7efff, false)
+            self.text(
+                if p.force_when_locked {
+                    "锁屏时可强制关机，请先保存文件"
+                } else {
+                    "请及时保存文件"
+                },
+                204.,
+                153.,
+                15.,
+                0xe7efff,
+                false,
+            )
         }
         let r = m.bounds(Later);
         self.solid(r, 12., 0x102353, 140);
@@ -699,11 +761,13 @@ impl Art {
                 21
             };
             cv.solid(
-                r.inset(if matches!(k, Hide | Exit | Mode(_) | Reminder) {
-                    3.
-                } else {
-                    0.
-                }),
+                r.inset(
+                    if matches!(k, Hide | Exit | Mode(_) | Reminder | ForceWhenLocked) {
+                        3.
+                    } else {
+                        0.
+                    },
+                ),
                 9.,
                 tint,
                 alpha,

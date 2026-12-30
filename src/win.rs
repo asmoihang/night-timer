@@ -1,14 +1,12 @@
 use crate::{
     schedule::{date_parts, Event, Now},
+    shutdown::{Outcome, Request},
     surface,
     ui::{Art, Key, Model, HEIGHT, WIDTH},
 };
 use std::{
     cell::RefCell,
-    ffi::OsString,
     mem::{size_of, zeroed},
-    os::windows::ffi::OsStringExt,
-    path::PathBuf,
     ptr::{null, null_mut},
 };
 use windows_sys::{
@@ -30,7 +28,6 @@ const REPORT: u32 = WM_APP + 4;
 const QUIT: u32 = WM_APP + 5;
 const POLL: usize = 1;
 const REPEAT: usize = 2;
-const ARGS: [&str; 5] = ["/s", "/t", "0", "/d", "p:0:0"];
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -40,41 +37,16 @@ fn now() -> Now {
         ticks: unsafe { GetTickCount64() } as i64,
     }
 }
-fn system_action() -> std::io::Result<PathBuf> {
-    let mut dir = [0u16; 1024];
-    let len = unsafe { GetSystemDirectoryW(dir.as_mut_ptr(), dir.len() as u32) } as usize;
-    if len == 0 || len >= dir.len() {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(PathBuf::from(OsString::from_wide(&dir[..len])).join("shutdown.exe"))
-}
-
-// This is the only code path which requests shutdown. No external timer exists
-// before expiry. In a test build this implementation is not compiled at all.
+// Both confirmation dialogs default to No. Integration tests answer in memory.
 #[cfg(not(test))]
-fn request_shutdown() -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    let exe = system_action().map_err(|e| e.to_string())?;
-    let result = std::process::Command::new(exe)
-        .args(ARGS)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if result.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "Windows 返回错误代码 {}，请检查关机权限。",
-            result.status.code().unwrap_or(-1)
-        ))
-    }
+fn confirm(h: HWND, message: &str) -> bool {
+    info(h, message, MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES
 }
 #[cfg(test)]
-thread_local! {static REQUESTS:std::cell::Cell<u32>=const {std::cell::Cell::new(0)};}
+thread_local! {static ANSWER:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};}
 #[cfg(test)]
-fn request_shutdown() -> Result<(), String> {
-    REQUESTS.with(|n| n.set(n.get() + 1));
-    Ok(())
+fn confirm(_: HWND, _: &str) -> bool {
+    ANSWER.with(|a| a.take())
 }
 
 fn info(h: HWND, text: &str, flags: u32) -> i32 {
@@ -113,7 +85,7 @@ struct App {
     scale: f32,
     pixels: Vec<u8>,
     dirty: bool,
-    pending: bool,
+    pending: Option<Request>,
     notice: String,
     repeat: bool,
     suspended: bool,
@@ -133,7 +105,7 @@ impl App {
             scale: 1.,
             pixels: vec![],
             dirty: true,
-            pending: false,
+            pending: None,
             notice: String::new(),
             repeat: false,
             suspended: false,
@@ -212,7 +184,12 @@ impl App {
     unsafe fn refresh_tray(&mut self, n: Now, force: bool) {
         let description = if let Some(p) = &self.model.plan {
             let (d, t) = date_parts(n, p.target(n));
-            format!("定时关机 · {d} {t} 关机")
+            let mode = if p.force_when_locked {
+                " · 锁屏时可强制关机"
+            } else {
+                ""
+            };
+            format!("定时关机 · {d} {t} 关机{mode}")
         } else {
             "定时关机 · 尚未设置".to_string()
         };
@@ -276,7 +253,7 @@ impl App {
     }
     unsafe fn dispatch(&mut self, key: Key, n: Now) {
         use Key::*;
-        if self.pending {
+        if self.pending.is_some() {
             return;
         }
         if !self.model.targets(false).contains(&key) {
@@ -297,6 +274,10 @@ impl App {
             Step(h, by) => self.model.form.step(h, by),
             Preset(i) => self.model.form.preset(i),
             Reminder => self.model.form.remind = !self.model.form.remind,
+            ForceWhenLocked => {
+                self.model.form.force_when_locked = !self.model.form.force_when_locked &&
+                    confirm(self.hwnd,"本次计划允许在锁屏时强制关机吗？\n\n如果到点时 Windows 因锁屏拒绝普通关机，程序会在确认仍锁屏后强制关闭应用。所有用户未保存的内容都可能丢失。");
+            }
             Mode(f) => {
                 self.model.form.fixed = f;
                 self.model.clear()
@@ -304,6 +285,7 @@ impl App {
             Start => {
                 if let Ok(plan) = self.model.form.plan(n) {
                     self.model.plan = Some(plan);
+                    self.model.form.force_when_locked = false;
                     self.suspended = false;
                     SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_CONTINUOUS);
                     self.update();
@@ -352,7 +334,9 @@ impl App {
                 PostMessageW(self.hwnd, REPORT, 0, 0);
             }
             Event::Expired => {
-                self.pending = true;
+                self.pending = Some(Request {
+                    force_when_locked: p.force_when_locked,
+                });
                 self.cancel();
                 PostMessageW(self.hwnd, RUN_DO, 0, 0);
             }
@@ -393,7 +377,7 @@ impl App {
         use Key::*;
         let n = now();
         let setup = self.model.plan.is_none();
-        if self.pending {
+        if self.pending.is_some() {
             return;
         }
         match v {
@@ -549,7 +533,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             ScreenToClient(h, &mut p);
             let x = p.x as f32 / a.scale;
             let y = p.y as f32 / a.scale;
-            if (115.0..255.0).contains(&y) && (26.0..382.0).contains(&x) {
+            if (111.0..238.0).contains(&y) && (26.0..382.0).contains(&x) {
                 a.wheel += (w >> 16) as i16 as i32;
                 let step = a.wheel / 120;
                 a.wheel %= 120;
@@ -618,19 +602,20 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         WM_SYSCOMMAND if w as u32 & 0xfff0 == SC_MINIMIZE => state(|a| a.hide()),
         RESTORE => state(|a| a.show()),
         RUN_DO => {
-            let ready = state(|a| std::mem::take(&mut a.pending));
-            if ready {
-                match request_shutdown() {
-                    Ok(()) => {
+            if let Some(request) = state(|a| a.pending.take()) {
+                let result = request.submit(|| {
+                    // This stays on the user's desktop. Unlocking on its own never retries.
+                    state(|a| a.show());
+                    confirm(h, "到点时电脑已锁屏，Windows 未执行关机。现在要正常关机吗？\n\n请先保存文件。选择“否”会结束本次计划。")
+                });
+                match result {
+                    Ok(Outcome::Submitted) => {
                         PostMessageW(h, QUIT, 0, 0);
                     }
+                    Ok(Outcome::Declined) => state(|a| a.show()),
                     Err(e) => {
                         state(|a| a.show());
-                        info(
-                            h,
-                            &format!("未能启动关机，计划已取消。\n{e}"),
-                            MB_ICONERROR | MB_OK,
-                        );
+                        info(h, &e.message(), MB_ICONERROR | MB_OK);
                     }
                 }
             }
@@ -789,12 +774,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn non_forced_local_request() {
-        let p = system_action().unwrap();
-        assert!(p.is_absolute() && p.ends_with("shutdown.exe") && p.is_file());
-        assert_eq!(ARGS, ["/s", "/t", "0", "/d", "p:0:0"]);
-    }
+    use crate::shutdown::{CALLS, REJECT_NEXT};
 
     #[test]
     fn hit_targets_and_key_entry() {
@@ -840,14 +820,26 @@ mod tests {
             UpdateWindow(h);
             click(h, 282., 80.);
             assert!(state(|a| a.model.form.fixed));
-            click(h, 245., 282.);
+            click(h, 245., 263.);
             assert_eq!(state(|a| a.model.form.value()), 0);
             click(h, 115., 84.);
-            click(h, 61., 281.);
-            click(h, 349., 359.);
+            click(h, 61., 263.);
+            click(h, 349., 310.);
             assert!(!state(|a| a.model.form.remind));
-            click(h, 349., 359.);
+            click(h, 349., 310.);
+            assert!(!state(|a| a.model.form.force_when_locked));
+            click(h, 361., 355.);
+            assert!(!state(|a| a.model.form.force_when_locked));
+            ANSWER.with(|r| r.set(true));
+            click(h, 361., 355.);
+            assert!(state(|a| a.model.form.force_when_locked));
             click(h, 209., 416.);
+            assert!(state(|a| a
+                .model
+                .plan
+                .as_ref()
+                .is_some_and(|p| p.force_when_locked)));
+            assert!(!state(|a| a.model.form.force_when_locked));
             assert_eq!(
                 state(|a| a.model.plan.as_ref().map(|p| p.span)),
                 Some(900_000)
@@ -857,6 +849,11 @@ mod tests {
             SendMessageW(h, TRAY, 1, WM_LBUTTONUP as isize);
             assert_ne!(IsWindowVisible(h), 0);
             click(h, 112., 414.);
+            assert!(state(|a| a
+                .model
+                .plan
+                .as_ref()
+                .is_some_and(|p| p.force_when_locked)));
             assert_eq!(
                 state(|a| a.model.plan.as_ref().map(|p| p.span)),
                 Some(1500_000)
@@ -870,7 +867,8 @@ mod tests {
                     ticks: n.ticks + 2_000_000,
                 })
             });
-            assert!(!state(|a| a.pending));
+            assert!(state(|a| a.pending.is_none()));
+            assert!(!state(|a| a.model.form.force_when_locked));
             click(h, 100., 180.);
             for k in [VK_0, VK_0, VK_0, VK_1] {
                 SendMessageW(h, WM_KEYDOWN, k as usize, 0);
@@ -887,7 +885,7 @@ mod tests {
             click(h, 299., 252.);
             assert!(state(|a| a.model.plan.is_none()));
             SendMessageW(h, RUN_DO, 0, 0);
-            assert_eq!(REQUESTS.with(|r| r.get()), 0);
+            assert!(CALLS.with(|r| r.borrow().is_empty()));
             let n = now();
             state(|a| {
                 a.dispatch(Key::Start, n);
@@ -898,10 +896,28 @@ mod tests {
                     })
                 }
             });
-            assert!(state(|a| a.pending));
+            assert!(state(|a| a.pending.is_some_and(|p| !p.force_when_locked)));
+            REJECT_NEXT.with(|r| r.set(Some(1271)));
             SendMessageW(h, RUN_DO, 0, 0);
             SendMessageW(h, RUN_DO, 0, 0);
-            assert_eq!(REQUESTS.with(|r| r.get()), 1);
+            assert_eq!(CALLS.with(|r| r.borrow().len()), 1);
+            assert!(state(|a| a.pending.is_none() && a.model.plan.is_none()));
+            // Accepting the retry after unlocking must still use the normal command.
+            state(|a| {
+                a.dispatch(Key::Start, n);
+                for delay in [59_800i64, 60_120] {
+                    a.tick(Now {
+                        wall: n.wall + delay,
+                        ticks: n.ticks + delay,
+                    });
+                }
+            });
+            ANSWER.with(|r| r.set(true));
+            REJECT_NEXT.with(|r| r.set(Some(1271)));
+            SendMessageW(h, RUN_DO, 0, 0);
+            SendMessageW(h, RUN_DO, 0, 0);
+            assert_eq!(CALLS.with(|r| r.borrow().len()), 3);
+            assert!(CALLS.with(|r| r.borrow().iter().all(|args| args.iter().all(|s| s != "/f"))));
             DestroyWindow(h);
             STATE.with(|s| s.take());
         }
